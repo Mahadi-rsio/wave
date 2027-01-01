@@ -1,3 +1,5 @@
+pub mod lock;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions as FsOpenOptions};
 use std::io::{Error, ErrorKind};
@@ -9,20 +11,14 @@ use std::time::Duration;
 
 use moka::sync::Cache;
 use parking_lot::{Mutex, RwLock};
-use sqlite_vfs::{DatabaseHandle, LockKind, OpenAccess, OpenOptions, Vfs, WalDisabled};
+use sqlite_vfs::{register, DatabaseHandle, LockKind, OpenAccess, OpenOptions, Vfs, WalDisabled};
+
+use lock::FileLockTable;
 
 /// Fixed 16KB page size for L1 RAM cache, L2 NVMe backing, and future R2 segments.
 pub const PAGE_SIZE: usize = 16 * 1024;
 
 type PageData = [u8; PAGE_SIZE];
-
-#[derive(Debug, Default)]
-struct FileLockTable {
-    shared_count: usize,
-    reserved: bool,
-    pending: bool,
-    exclusive: bool,
-}
 
 /// Shared state for a single logical file (e.g. `tenant_a.db` or `tenant_a.db-journal`).
 struct FileState {
@@ -51,9 +47,14 @@ impl WaveVfs {
         let nvme_dir = nvme_dir.as_ref().to_path_buf();
         fs::create_dir_all(&nvme_dir)?;
 
-        let page_cache = Cache::builder()
-            .max_capacity(max_cached_pages)
-            .build();
+        let page_cache = Cache::builder().max_capacity(max_cached_pages).build();
+
+        tracing::debug!(
+            nvme_dir = %nvme_dir.display(),
+            max_cached_pages,
+            page_size = PAGE_SIZE,
+            "Initialized WaveVfs"
+        );
 
         Ok(Self {
             nvme_dir,
@@ -61,6 +62,12 @@ impl WaveVfs {
             files: Arc::new(Mutex::new(HashMap::new())),
             temp_counter: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Register this VFS instance with SQLite under `name`.
+    pub fn register(self, name: &str, as_default: bool) -> Result<(), sqlite_vfs::RegisterError> {
+        tracing::debug!(vfs_name = name, as_default, "Registering VFS with SQLite");
+        register(name, self, as_default)
     }
 
     fn resolve_nvme_path(&self, db: &str) -> PathBuf {
@@ -84,11 +91,11 @@ impl Vfs for WaveVfs {
         let nvme_path = self.resolve_nvme_path(db);
         let mut files = self.files.lock();
 
-        let state = if let Some(existing) = files.get(db) {
+        let (state, reused) = if let Some(existing) = files.get(db) {
             if opts.access == OpenAccess::CreateNew {
                 return Err(Error::new(ErrorKind::AlreadyExists, "database already exists"));
             }
-            Arc::clone(existing)
+            (Arc::clone(existing), true)
         } else {
             let mut fs_opts = FsOpenOptions::new();
             fs_opts.read(true);
@@ -118,8 +125,19 @@ impl Vfs for WaveVfs {
                 locks: FileLockTable::default(),
             }));
             files.insert(db.to_string(), Arc::clone(&state));
-            state
+            (state, false)
         };
+
+        let logical_size = state.read().logical_size;
+        tracing::debug!(
+            db,
+            kind = ?opts.kind,
+            access = ?opts.access,
+            nvme_path = %nvme_path.display(),
+            logical_size,
+            reused,
+            "VFS open"
+        );
 
         Ok(WaveFileHandle {
             state,
@@ -131,32 +149,49 @@ impl Vfs for WaveVfs {
     fn delete(&self, db: &str) -> Result<(), Error> {
         let nvme_path = self.resolve_nvme_path(db);
         let mut files = self.files.lock();
+        let mut invalidated_pages = 0u64;
+
         if let Some(state) = files.remove(db) {
             let guard = state.read();
             let num_pages = guard.logical_size.div_ceil(PAGE_SIZE as u64);
             for page_idx in 0..num_pages {
                 self.page_cache.invalidate(&(db.to_string(), page_idx));
+                invalidated_pages += 1;
             }
         }
-        match fs::remove_file(&nvme_path) {
+
+        let result = match fs::remove_file(&nvme_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
-        }
+        };
+
+        tracing::debug!(
+            db,
+            nvme_path = %nvme_path.display(),
+            invalidated_pages,
+            ok = result.is_ok(),
+            "VFS delete"
+        );
+
+        result
     }
 
     fn exists(&self, db: &str) -> Result<bool, Error> {
         let nvme_path = self.resolve_nvme_path(db);
-        Ok(nvme_path.exists())
+        let exists = nvme_path.exists();
+        tracing::trace!(db, exists, "VFS exists");
+        Ok(exists)
     }
 
     fn temporary_name(&self) -> String {
         let id = self.temp_counter.fetch_add(1, Ordering::Relaxed);
-        format!("wave_tmp_{id}.db")
+        let name = format!("wave_tmp_{id}.db");
+        tracing::trace!(%name, "VFS temporary_name");
+        name
     }
 
     fn random(&self, buffer: &mut [i8]) {
-        // Simple xorshift64* PRNG seeded from stack address + counter for VFS entropy.
         let mut seed = self.temp_counter.fetch_add(1, Ordering::Relaxed)
             ^ (buffer.as_ptr() as u64)
             ^ 0x9E37_79B9_7F4A_7C15;
@@ -189,21 +224,34 @@ impl WaveFileHandle {
         page_idx: u64,
     ) -> Result<PageData, Error> {
         if let Some(dirty) = state.dirty_pages.get(&page_idx) {
+            tracing::trace!(db = %state.db_name, page_idx, tier = "dirty_ram", "Page hit");
             return Ok(*dirty);
         }
 
         let cache_key = (state.db_name.clone(), page_idx);
         if let Some(cached) = page_cache.get(&cache_key) {
+            tracing::trace!(db = %state.db_name, page_idx, tier = "l1_moka", "Page hit");
             return Ok(*cached);
         }
 
         let mut page = [0u8; PAGE_SIZE];
         let offset = page_idx * PAGE_SIZE as u64;
         let nvme_len = state.file.metadata()?.len();
-        if offset < nvme_len {
+        let bytes_read = if offset < nvme_len {
             let to_read = ((nvme_len - offset) as usize).min(PAGE_SIZE);
             read_exact_at_file(&state.file, &mut page[..to_read], offset)?;
-        }
+            to_read
+        } else {
+            0
+        };
+
+        tracing::debug!(
+            db = %state.db_name,
+            page_idx,
+            bytes_read,
+            tier = "l2_nvme",
+            "L1 miss -> loaded page from NVMe into L1 cache"
+        );
 
         page_cache.insert(cache_key, Arc::new(page));
         Ok(page)
@@ -244,13 +292,22 @@ impl DatabaseHandle for WaveFileHandle {
     type WalIndex = WalDisabled;
 
     fn size(&self) -> Result<u64, Error> {
-        Ok(self.state.read().logical_size)
+        let size = self.state.read().logical_size;
+        tracing::trace!(db = %self.state.read().db_name, size, "VFS size");
+        Ok(size)
     }
 
     fn read_exact_at(&mut self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         let state = self.state.read();
         if offset >= state.logical_size {
             buf.fill(0);
+            tracing::trace!(
+                db = %state.db_name,
+                offset,
+                requested = buf.len(),
+                logical_size = state.logical_size,
+                "VFS read past EOF (short read)"
+            );
             return Err(Error::from(ErrorKind::UnexpectedEof));
         }
 
@@ -271,15 +328,24 @@ impl DatabaseHandle for WaveFileHandle {
 
         if to_read < buf.len() {
             buf[to_read..].fill(0);
+            tracing::trace!(
+                db = %state.db_name,
+                offset,
+                to_read,
+                requested = buf.len(),
+                "VFS partial read at EOF"
+            );
             return Err(Error::from(ErrorKind::UnexpectedEof));
         }
 
+        tracing::trace!(db = %state.db_name, offset, len = buf.len(), "VFS read_exact_at");
         Ok(())
     }
 
     fn write_all_at(&mut self, buf: &[u8], offset: u64) -> Result<(), Error> {
         let mut state = self.state.write();
         let mut pos = 0usize;
+        let mut touched_pages = 0usize;
 
         while pos < buf.len() {
             let abs_off = offset + pos as u64;
@@ -301,12 +367,23 @@ impl DatabaseHandle for WaveFileHandle {
                 .insert((state.db_name.clone(), page_idx), Arc::new(page));
 
             pos += chunk;
+            touched_pages += 1;
         }
 
         let end_offset = offset + buf.len() as u64;
         if end_offset > state.logical_size {
             state.logical_size = end_offset;
         }
+
+        tracing::debug!(
+            db = %state.db_name,
+            offset,
+            len = buf.len(),
+            touched_pages,
+            dirty_total = state.dirty_pages.len(),
+            logical_size = state.logical_size,
+            "VFS write_all_at buffered in RAM"
+        );
 
         Ok(())
     }
@@ -315,6 +392,8 @@ impl DatabaseHandle for WaveFileHandle {
         let mut state = self.state.write();
         let logical_size = state.logical_size;
         let dirty = std::mem::take(&mut state.dirty_pages);
+        let dirty_count = dirty.len();
+        let mut bytes_flushed = 0usize;
 
         for (page_idx, page) in dirty {
             let offset = page_idx * PAGE_SIZE as u64;
@@ -325,6 +404,7 @@ impl DatabaseHandle for WaveFileHandle {
             write_all_at_file(&state.file, &page[..valid_len], offset)?;
             self.page_cache
                 .insert((state.db_name.clone(), page_idx), Arc::new(page));
+            bytes_flushed += valid_len;
         }
 
         state.file.set_len(logical_size)?;
@@ -333,6 +413,15 @@ impl DatabaseHandle for WaveFileHandle {
         } else {
             state.file.sync_all()?;
         }
+
+        tracing::debug!(
+            db = %state.db_name,
+            dirty_count,
+            bytes_flushed,
+            logical_size,
+            data_only,
+            "VFS sync flushed dirty pages to NVMe"
+        );
 
         Ok(())
     }
@@ -364,79 +453,14 @@ impl DatabaseHandle for WaveFileHandle {
         }
 
         state.file.set_len(size)?;
+        tracing::debug!(db = %state.db_name, old_size, new_size = size, "VFS set_len");
         Ok(())
     }
 
     fn lock(&mut self, lock: LockKind) -> Result<bool, Error> {
-        if self.current_lock == lock {
-            return Ok(true);
-        }
-
         let mut state = self.state.write();
-        let t = &mut state.locks;
-
-        let acquired = match (self.current_lock, lock) {
-            (LockKind::None, LockKind::Shared) => {
-                if t.pending || t.exclusive {
-                    false
-                } else {
-                    t.shared_count += 1;
-                    true
-                }
-            }
-            (LockKind::Shared, LockKind::Reserved) => {
-                if t.reserved || t.exclusive {
-                    false
-                } else {
-                    t.reserved = true;
-                    true
-                }
-            }
-            (LockKind::Shared | LockKind::Reserved, LockKind::Pending) => {
-                t.pending = true;
-                true
-            }
-            (LockKind::Shared | LockKind::Reserved | LockKind::Pending, LockKind::Exclusive) => {
-                if t.shared_count > 1 || t.exclusive {
-                    t.pending = true;
-                    false
-                } else {
-                    t.shared_count = 0;
-                    t.reserved = false;
-                    t.pending = false;
-                    t.exclusive = true;
-                    true
-                }
-            }
-            (_, LockKind::None) => {
-                match self.current_lock {
-                    LockKind::Shared => t.shared_count = t.shared_count.saturating_sub(1),
-                    LockKind::Reserved => {
-                        t.shared_count = t.shared_count.saturating_sub(1);
-                        t.reserved = false;
-                    }
-                    LockKind::Pending => {
-                        t.shared_count = t.shared_count.saturating_sub(1);
-                        t.reserved = false;
-                        t.pending = false;
-                    }
-                    LockKind::Exclusive => t.exclusive = false,
-                    LockKind::None => {}
-                }
-                true
-            }
-            (LockKind::Exclusive | LockKind::Pending | LockKind::Reserved, LockKind::Shared) => {
-                if self.current_lock == LockKind::Exclusive {
-                    t.exclusive = false;
-                    t.shared_count += 1;
-                }
-                t.reserved = false;
-                t.pending = false;
-                true
-            }
-            _ => false,
-        };
-
+        let db_name = state.db_name.clone();
+        let acquired = state.locks.transition(&db_name, self.current_lock, lock);
         if acquired {
             self.current_lock = lock;
         }
@@ -444,8 +468,7 @@ impl DatabaseHandle for WaveFileHandle {
     }
 
     fn reserved(&mut self) -> Result<bool, Error> {
-        let state = self.state.read();
-        Ok(state.locks.reserved || state.locks.pending || state.locks.exclusive)
+        Ok(self.state.read().locks.is_reserved_or_higher())
     }
 
     fn current_lock(&self) -> Result<LockKind, Error> {

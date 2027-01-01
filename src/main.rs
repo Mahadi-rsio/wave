@@ -1,32 +1,40 @@
-mod vfs;
-
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags};
-use sqlite_vfs::register;
 use tracing_subscriber::EnvFilter;
-use vfs::{WaveVfs, PAGE_SIZE};
+use wave::config::WaveConfig;
+use wave::vfs::{WaveVfs, PAGE_SIZE};
 
-const VFS_NAME: &str = "wave_vfs";
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("wave=debug"));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .with_thread_ids(true)
+        .with_line_number(true)
+        .init();
+}
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("wave=info".parse()?))
-        .init();
+    init_tracing();
 
-    let nvme_dir = std::env::temp_dir().join("wave_nvme_m1");
-    let _ = std::fs::remove_dir_all(&nvme_dir);
-    let vfs = WaveVfs::new(&nvme_dir, 1024)?;
+    let mut config = WaveConfig::from_env();
+    // Keep Milestone 1 demo self-contained and idempotent under /tmp.
+    config.nvme_dir = std::env::temp_dir().join("wave_nvme_m1");
+    let _ = std::fs::remove_dir_all(&config.nvme_dir);
 
-    // Register our custom VFS (not as default, so we explicitly verify VFS routing).
-    register(VFS_NAME, vfs.clone(), false)?;
-    tracing::info!(?nvme_dir, page_size = PAGE_SIZE, "Registered {VFS_NAME}");
+    tracing::info!(?config, page_size = PAGE_SIZE, "Starting Wave Milestone 1");
+
+    let vfs = WaveVfs::new(&config.nvme_dir, config.l1_max_pages)?;
+    vfs.clone().register(&config.vfs_name, false)?;
 
     let db_name = "tenant_alpha.db";
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
 
     // 1. Open via WaveVfs, configure 16KB SQLite pages, create table & insert rows.
     {
-        let conn = Connection::open_with_flags_and_vfs(db_name, flags, VFS_NAME)?;
+        let conn = Connection::open_with_flags_and_vfs(db_name, flags, &config.vfs_name)?;
         conn.pragma_update(None, "page_size", PAGE_SIZE as i64)?;
         conn.execute_batch(
             "
@@ -54,13 +62,13 @@ fn main() -> Result<()> {
 
     // 2. Re-open the same DB through WaveVfs and verify persistence + reads.
     {
-        let conn = Connection::open_with_flags_and_vfs(db_name, flags, VFS_NAME)?;
+        let conn = Connection::open_with_flags_and_vfs(db_name, flags, &config.vfs_name)?;
         let mut stmt = conn.prepare("SELECT id, name, qty FROM items ORDER BY id")?;
         let rows: Vec<(i64, String, i64)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<std::result::Result<_, _>>()?;
 
-        println!("Query results from {VFS_NAME} ({db_name}):");
+        println!("Query results from {} ({db_name}):", config.vfs_name);
         for (id, name, qty) in &rows {
             println!("  id={id}, name={name}, qty={qty}");
         }
@@ -70,13 +78,13 @@ fn main() -> Result<()> {
         assert_eq!(rows[1].2, 128);
     }
 
-    let nvme_file = nvme_dir.join(db_name);
+    let nvme_file = config.nvme_dir.join(db_name);
     let nvme_bytes = std::fs::metadata(&nvme_file)?.len();
-    println!(
-        "Success! NVMe file {} size={} bytes, L1 cached 16KB pages={}",
-        nvme_file.display(),
+    tracing::info!(
+        nvme_file = %nvme_file.display(),
         nvme_bytes,
-        vfs.cached_page_count()
+        l1_cached_pages = vfs.cached_page_count(),
+        "Milestone 1 verification complete"
     );
 
     Ok(())
@@ -93,7 +101,7 @@ mod tests {
 
         let vfs = WaveVfs::new(&nvme_dir, 256)?;
         let vfs_name = "wave_vfs_test";
-        register(vfs_name, vfs.clone(), false)?;
+        vfs.clone().register(vfs_name, false)?;
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let conn = Connection::open_with_flags_and_vfs("tenant_test.db", flags, vfs_name)?;
